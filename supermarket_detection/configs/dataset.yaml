@@ -1,0 +1,22 @@
+names:
+- bottle
+- can
+- package
+- box
+- bag
+- container
+- snack_bag
+- candy
+- beverage
+- dairy
+- frozen
+- bread
+- fruit
+- vegetable
+- meat
+- cereal
+nc: 16
+path: /home/ubuntu/supermarket_detection/datasets
+test: test/images
+train: train/images
+val: val/images
