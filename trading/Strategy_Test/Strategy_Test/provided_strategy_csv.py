@@ -115,6 +115,7 @@ class ProvidedStrategyCSV:
             df['delta_minutes'] = df['datetime'].diff().dt.total_seconds().div(60).fillna(1.0)
             df['velocity'] = (df['delta_price'].abs() / df['delta_minutes']).fillna(0.0)
             # Optional ATR filter (compute after we've established close_price)
+            # ATR filter computation (fixed syntax)
             if self.config.use_atr_filter and {'high', 'low'}.issubset(df.columns):
                 high_low = df['high'] - df['low']
                 high_close = np.abs(df['high'] - df['close_price'].shift())
@@ -140,13 +141,15 @@ class ProvidedStrategyCSV:
 
         if self.option_csv and os.path.isfile(self.option_csv):
             opt = pd.read_csv(self.option_csv)
-            # ... (rest of option data loading is unchanged)
             import re
             def parse_sym(sym: str):
                 m = re.search(r"(\d+)(CE|PE)$", sym)
                 if not m: return None, None
                 numstr, ot = m.group(1), m.group(2)
-                strike_num = int(numstr[-5:]) if len(numstr) >= 5 else int(numstr)
+                try:
+                    strike_num = int(numstr[-5:]) if len(numstr) >= 5 else int(numstr)
+                except ValueError:
+                    return None, None
                 strike_num = round(strike_num / 100.0) * 100
                 return float(strike_num), ot
             if 'time' in opt.columns:
@@ -154,13 +157,23 @@ class ProvidedStrategyCSV:
             else:
                 opt['datetime'] = pd.to_datetime(opt['date'])
             for c in ['close', 'ltp', 'last', 'Last']:
-                if c in opt.columns: opt['close_price'] = opt[c]; break
+                if c in opt.columns:
+                    opt['close_price'] = opt[c]
+                    break
             parsed = opt['symbol'].apply(lambda s: parse_sym(str(s)))
             opt['strike'] = parsed.apply(lambda x: x[0])
             opt['option_type'] = parsed.apply(lambda x: x[1])
             self.opt_df = opt[['datetime', 'symbol', 'strike', 'option_type', 'close_price']].dropna(subset=['strike'])
+            # Build fast lookup structure: {(strike, option_type): (times_array_int64, prices_array)}
+            self._opt_lookup = {}
+            temp = self.opt_df.sort_values('datetime')
+            for (strike, ot), grp in temp.groupby(['strike', 'option_type']):
+                times = grp['datetime'].astype('int64').to_numpy()
+                prices = grp['close_price'].to_numpy(dtype=float)
+                self._opt_lookup[(float(strike), ot)] = (times, prices)
         else:
             self.opt_df = None
+            self._opt_lookup = {}
             
 
     # get_iv, get_option_ltp, calculate_atm_strike (unchanged)
@@ -180,15 +193,21 @@ class ProvidedStrategyCSV:
         return max(0.0001, min(iv, 5.0))
 
     def get_option_ltp(self, current_dt: datetime, strike, option_type):
-        if self.opt_df is None: return None
-        day = self.opt_df[self.opt_df['datetime'].dt.normalize() == pd.to_datetime(current_dt).normalize()]
-        if day.empty: day = self.opt_df
-        cand = day[(day['strike'] == float(strike)) & (day['option_type'] == option_type)]
-        if cand.empty: return None
-        cand_before = cand[cand['datetime'] <= pd.to_datetime(current_dt)]
-        if not cand_before.empty:
-            return float(cand_before.sort_values('datetime').iloc[-1]['close_price'])
-        return float(cand.sort_values('datetime').iloc[0]['close_price'])
+        if not getattr(self, '_opt_lookup', None):
+            return None
+        key = (float(strike), option_type)
+        rec = self._opt_lookup.get(key)
+        if rec is None:
+            return None
+        times, prices = rec
+        if times.size == 0:
+            return None
+        target = np.int64(pd.to_datetime(current_dt).value)
+        # searchsorted for rightmost index <= target
+        idx = np.searchsorted(times, target, side='right') - 1
+        if idx < 0:
+            return float(prices[0])
+        return float(prices[idx])
 
     def calculate_atm_strike(self):
         self.atm_strike = round(self.underlying_ltp / 100.0) * 100.0
@@ -350,36 +369,14 @@ class ProvidedStrategyCSV:
 
 if __name__ == '__main__':
     p = argparse.ArgumentParser()
-    p.add_argument('--price-csv', required=True, help='Path to spot/underlying minute data CSV')
-    p.add_argument('--iv-csv', required=False, default='', help='(Optional) IV surface CSV. If omitted a flat 25% IV is assumed')
-    p.add_argument('--option-csv', required=False, help='(Optional) Options market CSV to use for actual LTPs instead of model pricing')
-    p.add_argument('--out-prefix', default='provided_run', help='Prefix for output result CSV files')
-    # Strategy parameter overrides
-    p.add_argument('--lot-size', type=int, default=30)
-    p.add_argument('--strike-distance', type=int, default=500)
-    p.add_argument('--drift-threshold', type=int, default=200)
-    p.add_argument('--max-active-straddles', type=int, default=2)
-    p.add_argument('--max-velocity', type=float, default=50.0, help='Block entries if |price change per minute| exceeds this')
-    p.add_argument('--start-time', type=str, default='09:15')
-    p.add_argument('--end-time', type=str, default='15:15')
-    p.add_argument('--use-atr-filter', action='store_true', help='Enable ATR based entry gating')
-    p.add_argument('--atr-period', type=int, default=20)
-    p.add_argument('--max-atr-threshold', type=float, default=75.0)
+    p.add_argument('--price-csv', required=True)
+    # Make IV CSV optional; if not provided, fallback default IV will be used
+    p.add_argument('--iv-csv', required=False, help='Optional IV CSV; if omitted a default IV of 0.25 is used')
+    p.add_argument('--option-csv', required=False, help='Optional options market CSV to use for LTPs')
+    p.add_argument('--out-prefix', default='provided_run')
     args = p.parse_args()
-    cfg = StrategyConfig(
-        lot_size=args.lot_size,
-        strike_distance=args.strike_distance,
-        drift_threshold=args.drift_threshold,
-        max_active_straddles=args.max_active_straddles,
-        max_velocity_threshold=args.max_velocity,
-        start_time=args.start_time,
-        end_time=args.end_time,
-        use_atr_filter=args.use_atr_filter,
-        atr_period=args.atr_period,
-        max_atr_threshold=args.max_atr_threshold
-    )
-    iv_path = args.iv_csv if args.iv_csv else None
-    s = ProvidedStrategyCSV(args.price_csv, iv_path, cfg)
+    cfg = StrategyConfig(lot_size=30)
+    s = ProvidedStrategyCSV(args.price_csv, args.iv_csv, cfg)
     if getattr(args, 'option_csv', None):
         s.set_option_csv(args.option_csv)
     s.run(out_prefix=args.out_prefix)
